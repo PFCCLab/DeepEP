@@ -340,10 +340,6 @@ public:
 
         // Streaming unzip: a receiver kernel runs on the compute stream concurrently with the dispatch kernel
         const bool unzip = unzip_chunk_size > 0;
-        // Profiling options (bit mask): 1 skips the copy epilogue, 2 skips the unzip receiver, others go to the kernel
-        // NOTES: see `kUnzipAblation*` in `hybrid_dispatch.cuh`, all but the lazy publishing break the outputs
-        const int unzip_ablation = get_env<int>("EP_UNZIP_ABLATION", 0);
-        const bool skip_copy_epilogue = unzip_ablation & 1, skip_unzip_receiver = unzip_ablation & 2;
         if (unzip) {
             EP_HOST_ASSERT(context->num_scaleout_ranks > 1 and "Streaming unzip only supports the hybrid dispatch");
             EP_HOST_ASSERT(do_expand and not do_zero_padding and not defer_epilogue);
@@ -709,7 +705,7 @@ public:
                         num_smem_bytes,
                         num_qps, context->num_gpu_timeout_cycles,
                         cached_mode, launch_deterministic_prologue, do_cpu_sync,
-                        unzip_slot_flags, current_unzip_epoch, unzip_ablation,
+                        unzip_slot_flags, current_unzip_epoch,
                         comm_stream);
 
         // For tensor recording
@@ -875,8 +871,7 @@ public:
                 CUDA_RUNTIME_CHECK(cudaMemsetAsync(chunk_done.data_ptr(), 0, chunk_done.nbytes(), compute_stream.stream()));
                 CUDA_RUNTIME_CHECK(cudaMemsetAsync(scratch.data_ptr(), 0, scratch.nbytes(), compute_stream.stream()));
 
-                if (not skip_unzip_receiver)
-                    launch_dispatch_unzip(context->buffer, context->workspace,
+                launch_dispatch_unzip(context->buffer, context->workspace,
                                       unzip_slot_flags, current_unzip_epoch,
                                       psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
                                       num_unaligned_recv_tokens_per_expert_ptr,
@@ -901,7 +896,7 @@ public:
                                       cached_mode, row_form,
                                       compute_stream);
                 unzip_result = pybind11::make_tuple(task_queue, atomic_to_zip, zip_to_atomic, num_valid_topk);
-            } else if (not skip_copy_epilogue) {
+            } else {
                 // Launch copy kernels with full SMs
                 launch_dispatch_copy_epilogue(context->buffer, context->workspace,
                                               psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),

@@ -98,7 +98,7 @@ static void launch_dispatch(void* x, void* sf,
                             const bool& cached_mode,
                             const bool& deterministic,
                             const bool& do_cpu_sync,
-                            int* unzip_slot_flags, const int& unzip_epoch, const int& unzip_ablation,
+                            int* unzip_slot_flags, const int& unzip_epoch,
                             const at::cuda::CUDAStream& stream) {
     // Cached mode does not support expert token counting
     if (cached_mode)
@@ -220,7 +220,7 @@ static void __instantiate_kernel() {{
             nccl_dev_comm, nccl_window,
             buffer,
             workspace, mapped_host_workspace,
-            unzip_slot_flags, unzip_epoch, unzip_ablation,
+            unzip_slot_flags, unzip_epoch,
             scaleout_rank_idx, scaleup_rank_idx
         );
     }

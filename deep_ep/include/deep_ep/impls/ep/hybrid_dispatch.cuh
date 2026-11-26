@@ -11,14 +11,6 @@
 
 namespace deep_ep::ep {
 
-// Streaming unzip options, from the `EP_UNZIP_ABLATION` environment variable (bit mask)
-// NOTES: bit 0 (skip copy epilogue) and bit 1 (skip receiver) are host-side only, the kernel ones are below.
-// `kUnzipAblationNoPublish` and `kUnzipAblationNoFence` break correctness and are only for profiling,
-// `kUnzipAblationEagerPublish` publishes every forward chunk instead of the default lazy publishing
-constexpr int kUnzipAblationNoPublish = 1 << 2;
-constexpr int kUnzipAblationNoFence = 1 << 3;
-constexpr int kUnzipAblationEagerPublish = 1 << 4;
-
 template <bool kDoCPUSync,
           bool kCachedMode, bool kDeterministic, bool kUnzip,
           int kNumSMs,
@@ -56,7 +48,7 @@ hybrid_dispatch_impl(
     void* buffer,
     void* workspace, void* mapped_host_workspace,
     // Streaming unzip: per-slot arrival flags (local address of the symmetric region) and the epoch value to publish
-    int* unzip_slot_flags, const int unzip_epoch, const int unzip_ablation,
+    int* unzip_slot_flags, const int unzip_epoch,
     const int scaleout_rank_idx, const int scaleup_rank_idx) {
     constexpr int kNumExpertsPerRank = kNumExperts / kNumRanks;
     constexpr int kNumExpertsPerScaleout = kNumExperts / kNumScaleoutRanks;
@@ -586,7 +578,6 @@ hybrid_dispatch_impl(
         // fence costs ~2% for FP8. So by default, a batch keeps growing (up to `kNumMaxPendingFlags` tokens) as
         // long as the next forward chunk is already available, and is published right before the warp would wait
         constexpr int kNumMaxPendingFlags = kNumSlotsPerForwardChunk * 2;
-        const bool lazy_publish = not (unzip_ablation & kUnzipAblationEagerPublish);
         int pending_flag_rank_idx[kNumMaxPendingFlags], pending_flag_slot_idx[kNumMaxPendingFlags];
         #pragma unroll
         for (int k = 0; k < kNumMaxPendingFlags; ++ k)
@@ -596,17 +587,14 @@ hybrid_dispatch_impl(
             if constexpr (kUnzip) {
                 if (num_pending_tokens == 0)
                     return;
-                if (not (unzip_ablation & kUnzipAblationNoPublish)) {
-                    ptx::tma_store_wait();
-                    if (not (unzip_ablation & kUnzipAblationNoFence))
-                        ptx::fence_acq_rel_sys();
-                    #pragma unroll
-                    for (int k = 0; k < kNumMaxPendingFlags; ++ k) {
-                        if (pending_flag_slot_idx[k] >= 0) {
-                            const auto flag_ptr = unzip_slot_flags +
-                                static_cast<int64_t>(scaleup_rank_idx) * (kNumScaleoutRanks * kNumMaxTokensPerRank) + pending_flag_slot_idx[k];
-                            ptx::st_relaxed_sys(gin.get_sym_ptr<ncclTeamTagLsa>(flag_ptr, pending_flag_rank_idx[k]), unzip_epoch);
-                        }
+                ptx::tma_store_wait();
+                ptx::fence_acq_rel_sys();
+                #pragma unroll
+                for (int k = 0; k < kNumMaxPendingFlags; ++ k) {
+                    if (pending_flag_slot_idx[k] >= 0) {
+                        const auto flag_ptr = unzip_slot_flags +
+                            static_cast<int64_t>(scaleup_rank_idx) * (kNumScaleoutRanks * kNumMaxTokensPerRank) + pending_flag_slot_idx[k];
+                        ptx::st_relaxed_sys(gin.get_sym_ptr<ncclTeamTagLsa>(flag_ptr, pending_flag_rank_idx[k]), unzip_epoch);
                     }
                 }
                 #pragma unroll
@@ -628,8 +616,7 @@ hybrid_dispatch_impl(
             if constexpr (kUnzip) {
                 const bool next_available = ptx::exchange(static_cast<int>(
                     stored_scaleout_tail_idx > stored_scaleout_old_tail_idx or stored_finish_flag > 0), recv_scaleout_rank_idx);
-                if (not lazy_publish or not next_available or
-                    num_pending_tokens + kNumSlotsPerForwardChunk > kNumMaxPendingFlags)
+                if (not next_available or num_pending_tokens + kNumSlotsPerForwardChunk > kNumMaxPendingFlags)
                     publish_pending_flags();
             }
 
