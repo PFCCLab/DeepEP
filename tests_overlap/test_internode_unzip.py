@@ -21,13 +21,7 @@ paddle.set_printoptions(linewidth=200)
 paddle.enable_compat(scope={"deep_ep"}, silent=True)
 import deep_ep
 
-# use develop paddlefleet
-FLEET_PATH = ("/root/paddlejob/share-storage/gpfs/system-public/liangshuhao"
-              "/erniebot_test_speed/third_party/PaddleFleet/src")
-sys.path.insert(0, FLEET_PATH)
 import paddlefleet
-assert paddlefleet.__path__[0] == os.path.join(FLEET_PATH, "paddlefleet"), (
-    f"Unexpected paddlefleet path: {paddlefleet.__path__[0]}")
 from paddlefleet.process_groups_config import ProcessGroupCollection
 from paddlefleet.tensor_parallel.random import model_parallel_cuda_manual_seed
 
@@ -152,7 +146,7 @@ def rows_equal(a, b, row_valid):
     """只比较有效行 (padding 行内容未定义)"""
     a, b = a.contiguous(), b.contiguous()
     mask = row_valid.reshape([-1] + [1] * (a.ndim - 1)).expand_as(a)
-    return bool(((a == b) | ~mask).all())
+    return ((a == b) | ~mask).all()
 
 
 def to_standard_order(handle, unzip, row_expert, row_valid):
@@ -181,30 +175,30 @@ def check_unzip(name, handle, recv_x, recv_indices, recv_probs, unzip,
     # 1. 映射表的一致性
     zip_to_atomic, atomic_to_zip = unzip.zip_to_atomic, unzip.atomic_to_zip
     valid_slot = zip_to_atomic >= 0
-    assert bool(((recv_indices >= 0) == valid_slot).all()), name
-    assert bool((unzip.num_valid_topk == valid_slot.astype("int32").sum(axis=1).astype("int32")).all()), name
-    assert bool((unzip.num_valid_topk > 0).all()), name
+    assert ((recv_indices >= 0) == valid_slot).all(), name
+    assert (unzip.num_valid_topk == valid_slot.astype("int32").sum(axis=1).astype("int32")).all(), name
+    assert (unzip.num_valid_topk > 0).all(), name
     rows = paddle.masked_select(zip_to_atomic, valid_slot).astype("int64")
     tokens = paddle.masked_select(
         paddle.arange(num_recv, dtype="int32").unsqueeze(1).expand_as(zip_to_atomic), valid_slot)
     experts = paddle.masked_select(recv_indices, valid_slot).astype("int64")
     assert rows.shape[0] == sum(tpe), name
-    assert bool((atomic_to_zip[rows] == tokens).all()), name
-    assert bool((row_expert[rows] == experts).all()), name
-    assert bool(((atomic_to_zip >= 0) == row_valid).all()), name  # 有效行恰好被填满, 无空洞
+    assert (atomic_to_zip[rows] == tokens).all(), name
+    assert (row_expert[rows] == experts).all(), name
+    assert ((atomic_to_zip >= 0) == row_valid).all(), name  # 有效行恰好被填满, 无空洞
     if not cached:
-        assert bool((handle.recv_src_metadata[:, 2:] == zip_to_atomic).all()), name
+        assert (handle.recv_src_metadata[:, 2:] == zip_to_atomic).all(), name
 
     # 2. recv 序: 行式布局下按源 token 全局下标严格递增
     src_idx = handle.recv_src_metadata[:, 0]
     if deterministic:
-        assert bool((src_idx[1:] > src_idx[:-1]).all()), name
+        assert (src_idx[1:] > src_idx[:-1]).all(), name
 
     # 3. 数据: 专家内按源 token 排序后应与 baseline 一致
     perm = to_standard_order(handle, unzip, row_expert, row_valid)
     if isinstance(recv_x, tuple):
-        assert rows_equal(recv_x[0].astype("float32")[perm], ref_x[0].astype("float32"), row_valid), name
-        assert rows_equal(recv_x[1].contiguous()[perm], ref_x[1], row_valid), name
+        assert rows_equal(recv_x[0][perm].float(), ref_x[0].float(), row_valid), name
+        assert rows_equal(recv_x[1][perm], ref_x[1], row_valid), name
     else:
         assert rows_equal(recv_x[perm], ref_x, row_valid), name
     if ref_probs is not None:
@@ -230,61 +224,65 @@ def get_combine_input(recv_x_bf16, recv_probs, row_expert_global):
     return x, probs
 
 
-def bench(fn):
-    for _ in range(3):
-        fn()
-    paddle.device.synchronize()
-    dist.barrier()
-    start = time.perf_counter()
-    for _ in range(NUM_PROFILE_ITERS):
-        fn()
-    paddle.device.synchronize()
-    return (time.perf_counter() - start) / NUM_PROFILE_ITERS * 1e6
-
-
-def bench_gpu(fn):
+def bench_gpu(name, fn):
     """GPU 时间线上从发起到当前流完成的耗时, 单位 us"""
     total = 0.0
+    e0, e1 = (paddle.cuda.Event(enable_timing=True) for _ in range(2))
+    paddle.base.core.nvprof_nvtx_push(name)
+
     for i in range(3 + NUM_PROFILE_ITERS):
-        paddle.device.synchronize()
-        dist.barrier()
-        e_start = paddle.device.Event(enable_timing=True)
-        e_end = paddle.device.Event(enable_timing=True)
-        e_start.record()
+        paddle.randn([1024, 1024, 1024])
+        dist.all_reduce(paddle.empty([1]))
+        paddle.base.core.nvprof_nvtx_push(str(i))
+        e0.record()
         fn()
-        e_end.record()
-        paddle.device.synchronize()
+        e1.record()
+        paddle.base.core.nvprof_nvtx_pop()
+        e1.synchronize()
         if i >= 3:
-            total += e_start.elapsed_time(e_end) * 1e3
-    return total / NUM_PROFILE_ITERS
+            total += e0.elapsed_time(e1) * 1e3
+
+    paddle.base.core.nvprof_nvtx_pop()
+    print(end=f"[rank {dist.get_rank()}] {name}: {total / NUM_PROFILE_ITERS:.3f} us\n")
 
 
-def bench_unzip_split(buffer, x_in, num_unzip_sms):
+def bench_unzip_split(name, buffer, x_in, topk_indices, topk_probs, num_unzip_sms):
     """分别测量 dispatch kernel 结束时刻和 receiver 结束时刻 (相对 dispatch 开始), 单位 us"""
-    side_stream = paddle.device.Stream()
+    global side_stream
+    try:
+        side_stream
+    except NameError:
+        side_stream = paddle.device.Stream()
     t_main, t_total = 0.0, 0.0
+    e0, e1, e2 = (paddle.device.Event(enable_timing=True) for _ in range(3))
+    paddle.base.core.nvprof_nvtx_push(name)
+
     for i in range(3 + NUM_PROFILE_ITERS):
-        paddle.device.synchronize()
-        dist.barrier()
-        e_start = paddle.device.Event(enable_timing=True)
-        e_main = paddle.device.Event(enable_timing=True)
-        e_end = paddle.device.Event(enable_timing=True)
-        e_start.record()
+        paddle.randn([1024, 1024, 1024])
+        dist.all_reduce(paddle.empty([1]))
+        paddle.base.core.nvprof_nvtx_push(str(i))
+        e0.record()
         recv_x, recv_indices, recv_probs, handle, event, unzip = buffer.dispatch(
-            x_in, topk_idx=topk_indices_g, topk_weights=topk_probs_g, num_experts=E,
+            x_in, topk_idx=topk_indices, topk_weights=topk_probs, num_experts=E,
             num_sms=NUM_COMM_SMS, async_with_compute_stream=True,
             do_expand=True, expert_alignment=FP8_ALIGN, use_tma_aligned_col_major_sf=True,
             unzip_chunk_size=CHUNK, num_unzip_sms=num_unzip_sms)
-        side_stream.wait_event(e_start)
         with paddle.device.stream_guard(side_stream):
             event.current_stream_wait()
-            e_main.record(side_stream)
-        e_end.record()
-        paddle.device.synchronize()
+            e1.record()
+        event.current_stream_wait()
+        e2.record()
+        paddle.base.core.nvprof_nvtx_pop()
+        e2.synchronize()
         if i >= 3:
-            t_main += e_start.elapsed_time(e_main) * 1e3
-            t_total += e_start.elapsed_time(e_end) * 1e3
-    return t_main / NUM_PROFILE_ITERS, t_total / NUM_PROFILE_ITERS
+            t_main += e0.elapsed_time(e1) * 1e3
+            t_total += e0.elapsed_time(e2) * 1e3
+
+    paddle.base.core.nvprof_nvtx_pop()
+    t_main /= NUM_PROFILE_ITERS
+    t_total /= NUM_PROFILE_ITERS
+    print(end=f"[rank {dist.get_rank()}] {name}: {t_main:.3f} {t_total:.3f} "
+          f"({'+' if t_total > t_main else ''}{t_total - t_main:.3f}) us\n")
 
 
 def main():
@@ -325,8 +323,8 @@ def main():
                 ref_x_fp8, ref_probs_fp8, ref_handle)
 
     # 确定性: 两次 dispatch 的 recv 序 (DeepEP 序) 完全一致, 且 fp8 数据就是 bf16 数据的量化
-    assert bool((handle.recv_src_metadata[:, :2] == handle_.recv_src_metadata[:, :2]).all())
-    assert bool((recv_indices == recv_indices_).all())
+    assert (handle.recv_src_metadata[:, :2] == handle_.recv_src_metadata[:, :2]).all()
+    assert (recv_indices == recv_indices_).all()
     valid_slot = unzip.zip_to_atomic >= 0
     rows_bf16 = paddle.masked_select(unzip.zip_to_atomic, valid_slot).astype("int64")
     rows_fp8 = paddle.masked_select(unzip_.zip_to_atomic, valid_slot).astype("int64")
@@ -336,8 +334,8 @@ def main():
     recv_x_rows = paddle.concat([recv_x[rows_bf16], paddle.zeros([num_padded_rows - num_rows, H], dtype=recv_x.dtype)])
     recv_x_q = quant_input(recv_x_rows)
     recv_x_q = (recv_x_q[0][:num_rows], recv_x_q[1][:num_rows])
-    assert bool((recv_x_q[0].astype("float32") == recv_x_[0].astype("float32")[rows_fp8]).all())
-    assert bool((recv_x_q[1] == recv_x_[1].contiguous()[rows_fp8]).all())
+    assert (recv_x_q[0].float() == recv_x_[0].float()[rows_fp8]).all()
+    assert (recv_x_q[1] == recv_x_[1].contiguous()[rows_fp8]).all()
 
     # 非确定性 buffer: recv 序不保证, 但重排后数据一致
     recv_x_nd, recv_indices_nd, recv_probs_nd, handle_nd, unzip_nd = dispatch_unzip(
@@ -351,8 +349,8 @@ def main():
     row_expert_global = row_expert + ep_offset
     x, probs = get_combine_input(recv_x, recv_probs, row_expert_global)
     hs_out, probs_out, _ = buffer.combine(x, handle, topk_weights=probs)
-    assert bool((hs_out == hs_embed).all())
-    assert bool((probs_out == probs_embed).all())
+    assert (hs_out == hs_embed).all()
+    assert (probs_out == probs_embed).all()
 
     # fp8 的 handle: 按相同 (token, topk) 槽位把 bf16 的 combine 输入搬到 fp8 的行上
     x_ = paddle.zeros_like(x)
@@ -360,14 +358,14 @@ def main():
     probs_ = paddle.zeros_like(probs)
     probs_[rows_fp8] = probs[rows_bf16]
     hs_out_, probs_out_, _ = buffer.combine(x_, handle_, topk_weights=probs_)
-    assert bool((hs_out_ == hs_embed).all())
-    assert bool((probs_out_ == probs_embed).all())
+    assert (hs_out_ == hs_embed).all()
+    assert (probs_out_ == probs_embed).all()
 
     _, row_expert_nd, _ = get_row_layout(handle_nd.num_recv_tokens_per_expert_list)
     x_nd, probs_nd = get_combine_input(recv_x_nd, recv_probs_nd, row_expert_nd + ep_offset)
     hs_out_nd, probs_out_nd, _ = buffer_nd.combine(x_nd, handle_nd, topk_weights=probs_nd)
-    assert bool((hs_out_nd == hs_embed).all())
-    assert bool((probs_out_nd == probs_embed).all())
+    assert (hs_out_nd == hs_embed).all()
+    assert (probs_out_nd == probs_embed).all()
 
     ############################## CACHED (BWD A) ##############################
 
@@ -375,7 +373,7 @@ def main():
     for name, x_in, ref in (("bf16-cached", hidden_states, ref_x), ("fp8-cached", hidden_states_fp8, ref_x_fp8)):
         recv_x_c, recv_indices_c, recv_probs_c, handle_c, unzip_c = dispatch_unzip(buffer, x_in, handle=handle)
         assert handle_c is handle and recv_probs_c is None
-        assert bool((recv_indices_c == recv_indices).all()), name
+        assert (recv_indices_c == recv_indices).all(), name
         check_unzip(name, handle_c, recv_x_c, recv_indices_c, None, unzip_c,
                     ref, None, ref_handle, cached=True)
         if name == "bf16-cached":
@@ -389,28 +387,27 @@ def main():
             handle_nx = copy.copy(handle)
             handle_nx.do_expand = False
             hs_out_c, _, _ = buffer.combine(zipped.cast("bfloat16"), handle_nx)
-            assert bool((hs_out_c == hs_embed).all()), name
+            assert (hs_out_c == hs_embed).all(), name
 
     dist.barrier()
     print("PASSED")
 
     ################################# PROFILE ##################################
 
-    results = []
-    global topk_indices_g, topk_probs_g
-    topk_indices_g, topk_probs_g = topk_indices, topk_probs
+    paddle.base.core.nvprof_start()
+    dist.barrier()
+
     for name, x_in in (("bf16", hidden_states), ("fp8", hidden_states_fp8)):
-        results.append((f"{name} baseline", bench(lambda: dispatch_baseline(buffer_nd, x_in, topk_indices, topk_probs))))
-        results.append((f"{name} baseline gpu", bench_gpu(lambda: dispatch_baseline(buffer_nd, x_in, topk_indices, topk_probs))))
-        results.append((f"{name} baseline+sort", bench(lambda: dispatch_baseline(buffer, x_in, topk_indices, topk_probs))))
-        results.append((f"{name} unzip", bench(lambda: dispatch_unzip(buffer, x_in, topk_indices, topk_probs))))
-        for num_unzip_sms in (8, 32):
-            t_main, t_total = bench_unzip_split(buffer, x_in, num_unzip_sms)
-            results.append((f"{name} unzip@{num_unzip_sms} gpu main", t_main))
-            results.append((f"{name} unzip@{num_unzip_sms} gpu total", t_total))
-        results.append((f"{name} unzip-nd", bench(lambda: dispatch_unzip(buffer_nd, x_in, topk_indices, topk_probs))))
-        results.append((f"{name} unzip-cached", bench(lambda: dispatch_unzip(buffer, x_in, handle=handle))))
-    print(f"[rank {rank}] " + ", ".join(f"{k}: {v:.1f} us" for k, v in results))
+        bench_gpu(f"{name} baseline-nd", lambda: dispatch_baseline(buffer_nd, x_in, topk_indices, topk_probs))
+        bench_gpu(f"{name} baseline+sort", lambda: dispatch_baseline(buffer, x_in, topk_indices, topk_probs))
+        bench_gpu(f"{name} unzip-nd", lambda: dispatch_unzip(buffer_nd, x_in, topk_indices, topk_probs))
+        bench_gpu(f"{name} unzip", lambda: dispatch_unzip(buffer, x_in, topk_indices, topk_probs))
+        bench_gpu(f"{name} unzip-cached", lambda: dispatch_unzip(buffer, x_in, handle=handle))
+        for num_unzip_sms in (8, 16, 24, 32):
+            bench_unzip_split(f"{name} unzip@{num_unzip_sms}", buffer, x_in, topk_indices, topk_probs, num_unzip_sms)
+
+    dist.barrier()
+    paddle.base.core.nvprof_stop()
 
 
 if __name__ == "__main__":

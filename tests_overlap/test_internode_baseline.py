@@ -6,9 +6,6 @@
 #
 ########################################
 
-import os
-import sys
-
 import paddle
 import paddle.distributed as dist
 from paddle.distributed import fleet
@@ -20,13 +17,7 @@ paddle.set_printoptions(linewidth=200)
 paddle.enable_compat(scope={"deep_ep"}, silent=True)
 import deep_ep
 
-# use develop paddlefleet
-FLEET_PATH = ("/root/paddlejob/share-storage/gpfs/system-public/liangshuhao"
-              "/erniebot_test_speed/third_party/PaddleFleet/src")
-sys.path.insert(0, FLEET_PATH)
 import paddlefleet
-assert paddlefleet.__path__[0] == os.path.join(FLEET_PATH, "paddlefleet"), (
-    f"Unexpected paddlefleet path: {paddlefleet.__path__[0]}")
 from paddlefleet.process_groups_config import ProcessGroupCollection
 from paddlefleet.tensor_parallel.random import model_parallel_cuda_manual_seed
 
