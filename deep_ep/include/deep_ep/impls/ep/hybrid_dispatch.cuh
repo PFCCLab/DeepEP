@@ -11,8 +11,16 @@
 
 namespace deep_ep::ep {
 
+// Streaming unzip options, from the `EP_UNZIP_ABLATION` environment variable (bit mask)
+// NOTES: bit 0 (skip copy epilogue) and bit 1 (skip receiver) are host-side only, the kernel ones are below.
+// `kUnzipAblationNoPublish` and `kUnzipAblationNoFence` break correctness and are only for profiling,
+// `kUnzipAblationEagerPublish` publishes every forward chunk instead of the default lazy publishing
+constexpr int kUnzipAblationNoPublish = 1 << 2;
+constexpr int kUnzipAblationNoFence = 1 << 3;
+constexpr int kUnzipAblationEagerPublish = 1 << 4;
+
 template <bool kDoCPUSync,
-          bool kCachedMode, bool kDeterministic,
+          bool kCachedMode, bool kDeterministic, bool kUnzip,
           int kNumSMs,
           int kNumNotifyWarps, int kNumScaleoutWarps, int kNumForwardWarps,
           int kNumScaleoutRanks, int kNumScaleupRanks,
@@ -47,6 +55,8 @@ hybrid_dispatch_impl(
     const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
     void* buffer,
     void* workspace, void* mapped_host_workspace,
+    // Streaming unzip: per-slot arrival flags (local address of the symmetric region) and the epoch value to publish
+    int* unzip_slot_flags, const int unzip_epoch, const int unzip_ablation,
     const int scaleout_rank_idx, const int scaleup_rank_idx) {
     constexpr int kNumExpertsPerRank = kNumExperts / kNumRanks;
     constexpr int kNumExpertsPerScaleout = kNumExperts / kNumScaleoutRanks;
@@ -392,6 +402,14 @@ hybrid_dispatch_impl(
                 if (warp_idx == 2)
                     do_psum(src_rank_count, psum_num_recv_tokens_per_scaleup_rank + kNumScaleupRanks, kNumRanks, 0);
             }
+
+            // Streaming unzip: publish the prefix sums (and the unaligned expert counts) to the concurrent receiver
+            if constexpr (kUnzip) {
+                __threadfence();
+                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                if (thread_idx == 0)
+                    ptx::st_release_sys(workspace_layout.get_unzip_psum_ready_ptr(), unzip_epoch);
+            }
         }
     } else if (warp_idx < kNumNotifyWarps + kNumScaleoutWarps) {
         const int scaleout_warp_idx = warp_idx - kNumNotifyWarps;
@@ -561,12 +579,59 @@ hybrid_dispatch_impl(
         int stored_finish_flag = lane_idx >= kNumScaleoutRanks;
         int stored_scaleout_tail_idx = 0;
         int recv_scaleout_rank_idx = channel_idx % kNumScaleoutRanks;
+
+        // Streaming unzip: every lane remembers the slots its TMA stores wrote, and publishes the arrival flags
+        // in batches (one store wait and one system fence per batch)
+        // NOTES: a per-token `st.release.sys` slows the forwarder down substantially, and even the per-chunk
+        // fence costs ~2% for FP8. So by default, a batch keeps growing (up to `kNumMaxPendingFlags` tokens) as
+        // long as the next forward chunk is already available, and is published right before the warp would wait
+        constexpr int kNumMaxPendingFlags = kNumSlotsPerForwardChunk * 2;
+        const bool lazy_publish = not (unzip_ablation & kUnzipAblationEagerPublish);
+        int pending_flag_rank_idx[kNumMaxPendingFlags], pending_flag_slot_idx[kNumMaxPendingFlags];
+        #pragma unroll
+        for (int k = 0; k < kNumMaxPendingFlags; ++ k)
+            pending_flag_slot_idx[k] = -1;
+        int num_pending_tokens = 0;
+        const auto publish_pending_flags = [&]() {
+            if constexpr (kUnzip) {
+                if (num_pending_tokens == 0)
+                    return;
+                if (not (unzip_ablation & kUnzipAblationNoPublish)) {
+                    ptx::tma_store_wait();
+                    if (not (unzip_ablation & kUnzipAblationNoFence))
+                        ptx::fence_acq_rel_sys();
+                    #pragma unroll
+                    for (int k = 0; k < kNumMaxPendingFlags; ++ k) {
+                        if (pending_flag_slot_idx[k] >= 0) {
+                            const auto flag_ptr = unzip_slot_flags +
+                                static_cast<int64_t>(scaleup_rank_idx) * (kNumScaleoutRanks * kNumMaxTokensPerRank) + pending_flag_slot_idx[k];
+                            ptx::st_relaxed_sys(gin.get_sym_ptr<ncclTeamTagLsa>(flag_ptr, pending_flag_rank_idx[k]), unzip_epoch);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int k = 0; k < kNumMaxPendingFlags; ++ k)
+                    pending_flag_slot_idx[k] = -1;
+                num_pending_tokens = 0;
+                __syncwarp();
+            }
+        };
+
         uint32_t wip_mask;
         while ((wip_mask = ptx::gather(stored_scaleout_tail_idx > stored_scaleout_old_tail_idx or stored_finish_flag == 0))) {
             // Pick next rank in round-robin
             const auto offset = (recv_scaleout_rank_idx + 1) % kNumScaleoutRanks;
             const auto hi_mask = (wip_mask >> offset) << offset;
             recv_scaleout_rank_idx = hi_mask ? ptx::ffs(hi_mask) : ptx::ffs(wip_mask);
+
+            // Streaming unzip: publish the pending flags before waiting for new scale-out data (or when full)
+            if constexpr (kUnzip) {
+                const bool next_available = ptx::exchange(static_cast<int>(
+                    stored_scaleout_tail_idx > stored_scaleout_old_tail_idx or stored_finish_flag > 0), recv_scaleout_rank_idx);
+                if (not lazy_publish or not next_available or
+                    num_pending_tokens + kNumSlotsPerForwardChunk > kNumMaxPendingFlags)
+                    publish_pending_flags();
+            }
 
             // Wait for this rank to have data (or finish)
             comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
@@ -679,7 +744,16 @@ hybrid_dispatch_impl(
                         stored_dst_scaleup_rank_idx);
                     ptx::tma_store_1d(dst_ptr, tma_buffer.get_base_ptr(), tma_buffer.get_num_bytes<false>());
                     ptx::tma_store_commit();
+                    if constexpr (kUnzip) {
+                        #pragma unroll
+                        for (int k = 0; k < kNumMaxPendingFlags; ++ k) {
+                            if (k == num_pending_tokens)
+                                pending_flag_rank_idx[k] = stored_dst_scaleup_rank_idx, pending_flag_slot_idx[k] = stored_dst_slot_idx;
+                        }
+                    }
                 }
+                if constexpr (kUnzip)
+                    num_pending_tokens += 1;
                 __syncwarp();
 
                 // Add per-scale-up counter
@@ -718,13 +792,17 @@ hybrid_dispatch_impl(
             }
         }
 
+        // Streaming unzip: publish the very last chunk
+        publish_pending_flags();
+
         // Assign the source token index part of the metadata into `-1` as an ending mark
         if (kBuildReverseMeta and ptx::elect_one_sync())
             token_metadata_at_forward[num_tokens_processed * kNumForwardMetadataDims] = -1;
         __syncwarp();
 
         // Update linked list's ending position
-        if constexpr (kBuildReverseMeta) {
+        // NOTES: the streaming unzip receiver derives the endings by itself, as it cannot wait for this write
+        if constexpr (kBuildReverseMeta and not kUnzip) {
             const auto tail_ptr = workspace_layout.get_channel_scaleup_tail_ptr(channel_idx, scaleup_rank_idx);
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i) {

@@ -98,10 +98,15 @@ static void launch_dispatch(void* x, void* sf,
                             const bool& cached_mode,
                             const bool& deterministic,
                             const bool& do_cpu_sync,
+                            int* unzip_slot_flags, const int& unzip_epoch, const int& unzip_ablation,
                             const at::cuda::CUDAStream& stream) {
     // Cached mode does not support expert token counting
     if (cached_mode)
         EP_HOST_ASSERT(cumulative_local_expert_recv_stats == nullptr);
+
+    // Streaming unzip only exists for the hybrid kernel
+    const bool unzip = unzip_slot_flags != nullptr;
+    EP_HOST_ASSERT(not unzip or num_scaleout_ranks > 1);
 
     // The cached mode replays the recorded slot table, so it takes precedence
     EP_HOST_ASSERT(not (deterministic and cached_mode));
@@ -155,9 +160,9 @@ static void launch_dispatch(void* x, void* sf,
             num_qps, num_timeout_cycles);
     } else {
         header_name = "hybrid_dispatch";
-        func_name = std::format("hybrid_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+        func_name = std::format("hybrid_dispatch_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
             do_cpu_sync,
-            cached_mode, deterministic,
+            cached_mode, deterministic, unzip,
             num_sms,
             num_notify_warps, num_scaleout_warps, num_forward_warps,
             num_scaleout_ranks, num_scaleup_ranks,
@@ -215,6 +220,7 @@ static void __instantiate_kernel() {{
             nccl_dev_comm, nccl_window,
             buffer,
             workspace, mapped_host_workspace,
+            unzip_slot_flags, unzip_epoch, unzip_ablation,
             scaleout_rank_idx, scaleup_rank_idx
         );
     }
@@ -277,6 +283,94 @@ static void __instantiate_kernel() {{
         num_unaligned_recv_tokens_per_expert,
         num_recv_tokens,
         recv_sf_token_stride, recv_sf_hidden_stride,
+        scaleout_rank_idx, scaleup_rank_idx
+    );
+}
+
+// Must stay in sync with `unzip::kNumStageEntries` and the scratch layout in `dispatch_unzip.cuh`
+constexpr int kNumUnzipStageEntries = 128;
+constexpr int kNumUnzipScratchHeaderInts = 2;
+
+static int get_unzip_num_scratch_ints(const int& num_local_experts, const int& num_channels, const int& num_scaleup_ranks) {
+    return num_local_experts + kNumUnzipScratchHeaderInts + num_channels * num_scaleup_ranks;
+}
+
+static void launch_dispatch_unzip(void* buffer, void* workspace,
+                                  const int* slot_flags, const int& epoch,
+                                  const int* psum_num_recv_tokens_per_scaleup_rank,
+                                  const int* num_unaligned_recv_tokens_per_expert,
+                                  int* psum_num_recv_tokens_per_expert,
+                                  void* unzipped_x, void* unzipped_sf,
+                                  const int& unzipped_sf_token_stride, const int& unzipped_sf_hidden_stride,
+                                  float* unzipped_probs,
+                                  topk_idx_t* recv_topk_idx,
+                                  int* atomic_to_zip, int* zip_to_atomic, int* num_valid_topk,
+                                  int* recv_src_metadata, int* channel_linked_list,
+                                  int* scratch, int* chunk_done, int* task_queue,
+                                  const int& num_recv_tokens, const int& chunk_size,
+                                  const int& num_max_tokens_per_rank,
+                                  const int& num_hidden_bytes, const int& num_sf_packs,
+                                  const int& num_experts, const int& num_topk, const int& expert_alignment,
+                                  const int& scaleout_rank_idx, const int& scaleup_rank_idx,
+                                  const int& num_scaleout_ranks, const int& num_scaleup_ranks,
+                                  const int& num_channels,
+                                  const int& num_sms, const int& num_smem_bytes,
+                                  const int64_t& num_timeout_cycles,
+                                  const bool& cached_mode, const bool& row_form,
+                                  const at::cuda::CUDAStream& stream) {
+    EP_HOST_ASSERT(num_scaleout_ranks > 1 and "Streaming unzip only supports the hybrid dispatch");
+    EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
+    const auto num_ranks = num_scaleout_ranks * num_scaleup_ranks;
+    const auto num_local_experts = num_experts / num_ranks;
+    EP_HOST_ASSERT(num_local_experts <= 32 and num_topk <= 32);
+
+    // Shared memory: fixed metadata, then one token buffer and the stage per warp
+    // NOTES: must stay in sync with the layout in `dispatch_unzip.cuh`
+    const auto num_rows = row_form ? num_ranks : num_scaleup_ranks;
+    const auto num_fixed_smem_bytes = math::align<int>((3 * num_local_experts + num_rows + 1) * sizeof(int), kNumTMAAlignmentBytes);
+    const auto token_layout = layout::TokenLayout(num_hidden_bytes, num_sf_packs * sizeof(sf_pack_t), num_topk, true);
+    const auto num_warp_smem_bytes = token_layout.get_num_bytes<true>() + kNumUnzipStageEntries * static_cast<int>(sizeof(int));
+    const auto num_warps = std::min((num_smem_bytes - num_fixed_smem_bytes) / num_warp_smem_bytes, 32);
+    EP_HOST_ASSERT(num_warps > 0 and "Insufficient shared memory");
+    const auto num_used_smem_bytes = num_fixed_smem_bytes + num_warps * num_warp_smem_bytes;
+
+    // Compile
+    const auto kernel = jit->compile("dispatch_unzip", std::format(R"(
+#include <deep_ep/impls/ep/dispatch_unzip.cuh>
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&deep_ep::ep::dispatch_unzip_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+}}
+)", cached_mode, row_form,
+        num_sms, num_warps,
+        num_scaleout_ranks, num_scaleup_ranks,
+        num_hidden_bytes, num_sf_packs,
+        num_max_tokens_per_rank,
+        num_experts, num_topk, expert_alignment,
+        num_channels,
+        num_timeout_cycles));
+
+    // Launch
+    jit->launch(
+        kernel, {
+            .stream = stream.stream(),
+            .num_smem_bytes = num_used_smem_bytes,
+            .grid_dim = dim3(num_sms, 1, 1),
+            .block_dim = dim3(num_warps * 32, 1, 1),
+        },
+        buffer, workspace,
+        slot_flags, epoch,
+        psum_num_recv_tokens_per_scaleup_rank,
+        num_unaligned_recv_tokens_per_expert,
+        psum_num_recv_tokens_per_expert,
+        unzipped_x, static_cast<sf_pack_t*>(unzipped_sf),
+        unzipped_sf_token_stride, unzipped_sf_hidden_stride,
+        unzipped_probs,
+        recv_topk_idx,
+        atomic_to_zip, zip_to_atomic, num_valid_topk,
+        recv_src_metadata, channel_linked_list,
+        scratch, chunk_done, task_queue,
+        num_recv_tokens, chunk_size,
         scaleout_rank_idx, scaleup_rank_idx
     );
 }

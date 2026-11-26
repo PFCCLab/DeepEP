@@ -21,6 +21,8 @@ struct alignas(kNumRDMAAlignmentBytes) EPSignals {
     // Per-source-rank received token counts, used by the hybrid deterministic mode only
     int deterministic_src_rank_count[kNumMaxRanks];
     int lb_chunk_idx_counter;
+    // Streaming unzip: set to the dispatch epoch once the receive-side prefix sums are written
+    int unzip_psum_ready;
 };
 EP_STATIC_ASSERT(sizeof(EPSignals) <= kNumMaxSignalBytes, "Too many signals");
 
@@ -118,6 +120,10 @@ struct EPWorkspaceLayout {
 
     __forceinline__ __device__ __host__ int* get_lb_chunk_idx_counter_ptr() const {
         return &signals.lb_chunk_idx_counter;
+    }
+
+    __forceinline__ __device__ __host__ int* get_unzip_psum_ready_ptr() const {
+        return &signals.unzip_psum_ready;
     }
 
     // Per-source-rank received token counts, used by the hybrid deterministic mode only.

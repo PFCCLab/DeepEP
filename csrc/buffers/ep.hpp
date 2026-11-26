@@ -2,6 +2,7 @@
 
 #include <c10/util/accumulate.h>
 #include <cuda_runtime.h>
+#include <limits>
 #include <memory>
 #include <vector>
 #include <pybind11/functional.h>
@@ -39,6 +40,11 @@ class EPBuffer: public BufferBase {
 
     // Whether to use deterministic algorithms
     bool deterministic;
+
+    // Streaming unzip states: the arrival flag region (at the end of the EP buffer) and the dispatch epoch
+    // NOTES: every rank issues the same sequence of unzip dispatches, so the epochs agree across ranks
+    mutable int64_t unzip_flag_offset = -1;
+    mutable int unzip_epoch = 0;
 
     // Some EP hybrid mode settings
     static constexpr int kNumMaxChannelsPerSM = 8;
@@ -251,6 +257,16 @@ public:
         }
     }
 
+    // Per-slot arrival flags of the streaming unzip, `[num_scaleup_ranks, num_scaleout_ranks * num_max_tokens_per_rank]`
+    // NOTES: placed at the end of the EP buffer, so that neither dispatch nor combine data can overwrite them
+    static int64_t get_unzip_flag_buffer_size(const int& num_max_tokens_per_rank,
+                                              const int& num_scaleout_ranks, const int& num_scaleup_ranks) {
+        if (num_scaleout_ranks == 1)
+            return 0;
+        return math::align<int64_t>(static_cast<int64_t>(num_scaleup_ranks) * num_scaleout_ranks *
+                                    num_max_tokens_per_rank * sizeof(int), kNumAllocationAlignmentBytes);
+    }
+
     static int64_t calculate_buffer_size(const int64_t& nccl_comm,
                                          const int& num_max_tokens_per_rank, const int& hidden,
                                          int num_topk, const bool& use_fp8_dispatch,
@@ -283,8 +299,9 @@ public:
             num_scaleout_ranks, num_scaleup_ranks,
             is_scaleup_nvlink, allow_multiple_reduction);
 
-        // Return the maximum of those layouts, aligned to 2 MB
-        return math::align<int64_t>(std::max(num_dispatch_bytes, num_combine_bytes), kNumAllocationAlignmentBytes);
+        // Return the maximum of those layouts, aligned to 2 MB, plus the streaming unzip flags
+        return math::align<int64_t>(std::max(num_dispatch_bytes, num_combine_bytes), kNumAllocationAlignmentBytes) +
+               get_unzip_flag_buffer_size(num_max_tokens_per_rank, num_scaleout_ranks, num_scaleup_ranks);
     }
 
     pybind11::tuple
@@ -313,11 +330,28 @@ public:
              const bool& do_cpu_sync,
              const bool& do_expand, const bool& do_zero_padding,
              const bool& use_tma_aligned_col_major_sf,
-             const bool& defer_epilogue) const {
+             const bool& defer_epilogue,
+             const int& unzip_chunk_size,
+             const int& num_unzip_sms) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
         EP_HOST_ASSERT((num_sms > 1 or context->num_scaleout_ranks == 1 or context->num_scaleup_ranks == 1) and
                        "Hybrid dispatch requires at least 2 SMs");
+
+        // Streaming unzip: a receiver kernel runs on the compute stream concurrently with the dispatch kernel
+        const bool unzip = unzip_chunk_size > 0;
+        // Profiling options (bit mask): 1 skips the copy epilogue, 2 skips the unzip receiver, others go to the kernel
+        // NOTES: see `kUnzipAblation*` in `hybrid_dispatch.cuh`, all but the lazy publishing break the outputs
+        const int unzip_ablation = get_env<int>("EP_UNZIP_ABLATION", 0);
+        const bool skip_copy_epilogue = unzip_ablation & 1, skip_unzip_receiver = unzip_ablation & 2;
+        if (unzip) {
+            EP_HOST_ASSERT(context->num_scaleout_ranks > 1 and "Streaming unzip only supports the hybrid dispatch");
+            EP_HOST_ASSERT(do_expand and not do_zero_padding and not defer_epilogue);
+            EP_HOST_ASSERT(async_with_compute_stream and not allocate_on_comm_stream and not previous_event.has_value());
+            EP_HOST_ASSERT(num_unzip_sms > 0 and num_sms + num_unzip_sms <= jit->device.get_num_sms());
+            EP_HOST_ASSERT(unzip_chunk_size % expert_alignment == 0);
+            EP_HOST_ASSERT((cached_num_recv_tokens.has_value() or do_cpu_sync) and "Streaming unzip requires exact counts");
+        }
 
         // SM count for the deterministic prologue kernel (0 for automatic: at most 64 SMs)
         EP_HOST_ASSERT(num_prologue_sms >= 0 and num_prologue_sms <= jit->device.get_num_sms());
@@ -436,8 +470,9 @@ public:
         // prefix sums, so the shape there is `[num_scaleup_ranks | num_ranks]`
         // The expanded layout assigns its output rows with atomics, which the kernel-side
         // deterministic path cannot make reproducible, so it keeps using the sorting epilogue
+        // NOTES: the streaming unzip does not sort, it relies on the kernel-side path for a deterministic receive order
         // NOTES: must stay in sync with `EPBuffer.dispatch` in `deep_ep/buffers/ep.py`
-        const bool use_deterministic_kernel = deterministic and not do_expand;
+        const bool use_deterministic_kernel = deterministic and (not do_expand or unzip);
         bool row_form = use_deterministic_kernel and context->num_scaleout_ranks > 1;
         auto psum_num_recv_tokens_per_scaleup_rank = cached_psum_num_recv_tokens_per_scaleup_rank.value_or(torch::Tensor());
         if (cached_mode) {
@@ -624,6 +659,32 @@ public:
         std::fill_n(host_workspace_layout.get_scaleup_expert_count_ptr<false>(), num_local_experts, 0);
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
+        // Streaming unzip: locate (and lazily clean) the arrival flags, then advance the epoch
+        int* unzip_slot_flags = nullptr;
+        int current_unzip_epoch = 0;
+        if (unzip) {
+            const auto num_flag_bytes = get_unzip_flag_buffer_size(
+                num_max_tokens_per_rank, context->num_scaleout_ranks, context->num_scaleup_ranks);
+            const auto num_data_bytes = std::max(
+                get_dispatch_buffer_size(num_max_tokens_per_rank, hidden, num_sf_packs, num_topk, x.element_size(),
+                                         context->num_scaleout_ranks, context->num_scaleup_ranks,
+                                         context->is_scaleup_nvlink),
+                get_combine_buffer_size(num_max_tokens_per_rank, hidden, num_topk,
+                                        context->num_scaleout_ranks, context->num_scaleup_ranks,
+                                        context->is_scaleup_nvlink, allow_multiple_reduction));
+            EP_HOST_ASSERT(num_data_bytes + num_flag_bytes <= num_buffer_bytes and "Insufficient buffer for streaming unzip");
+            const auto flag_offset = num_buffer_bytes - num_flag_bytes;
+            unzip_slot_flags = math::advance_ptr<int>(context->buffer, flag_offset);
+
+            // NOTES: the dispatch kernel starts with a global barrier, so all ranks' cleaning is done before any remote flag write
+            if (flag_offset != unzip_flag_offset or unzip_epoch == std::numeric_limits<int>::max()) {
+                CUDA_RUNTIME_CHECK(cudaMemsetAsync(unzip_slot_flags, 0, num_flag_bytes, comm_stream.stream()));
+                unzip_flag_offset = flag_offset;
+                unzip_epoch = 0;
+            }
+            current_unzip_epoch = ++ unzip_epoch;
+        }
+
         // Do dispatch into the buffers (with SM limitation)
         launch_dispatch(x.data_ptr(), sf_ptr,
                         topk_idx.data_ptr<topk_idx_t>(), topk_weights_ptr,
@@ -648,6 +709,7 @@ public:
                         num_smem_bytes,
                         num_qps, context->num_gpu_timeout_cycles,
                         cached_mode, launch_deterministic_prologue, do_cpu_sync,
+                        unzip_slot_flags, current_unzip_epoch, unzip_ablation,
                         comm_stream);
 
         // For tensor recording
@@ -768,8 +830,9 @@ public:
                                                sf->options());
                 recv_sf_ptr = recv_sf->data_ptr();
             }
-            if (not do_expand) {
-                recv_topk_idx = torch::empty({num_allocated_tokens, num_topk}, topk_idx.options());
+            // NOTES: the streaming unzip also outputs the local expert indices, as the chunked zip needs them
+            if (not do_expand or unzip) {
+                recv_topk_idx = torch::empty({num_recv_tokens, num_topk}, topk_idx.options());
                 recv_topk_idx_ptr = recv_topk_idx->data_ptr<topk_idx_t>();
             }
             if (topk_weights.has_value()) {
@@ -791,28 +854,77 @@ public:
             }
             EP_HOST_ASSERT(psum_num_recv_tokens_per_expert.size(0) == num_local_experts);
 
-            // Launch copy kernels with full SMs
-            launch_dispatch_copy_epilogue(context->buffer, context->workspace,
-                                          psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
-                                          psum_num_recv_tokens_per_expert.data_ptr<int>(),
-                                          recv_x.data_ptr(), recv_sf_ptr,
-                                          recv_topk_idx_ptr, recv_topk_weights_ptr,
-                                          recv_src_metadata.data_ptr<int>(),
-                                          channel_linked_list_ptr,
-                                          num_unaligned_recv_tokens_per_expert_ptr,
-                                          num_recv_tokens, num_max_tokens_per_rank,
-                                          num_hidden_bytes,
-                                          num_sf_packs, recv_sf_token_stride, recv_sf_hidden_stride,
-                                          num_experts, num_topk, expert_alignment,
-                                          context->scaleout_rank_idx, context->scaleup_rank_idx,
-                                          context->num_scaleout_ranks, context->num_scaleup_ranks,
-                                          jit->device.get_num_sms(),
-                                          jit->device.get_num_smem_bytes(),
-                                          num_channels,
-                                          do_expand, cached_mode,
-                                          do_zero_padding,
-                                          row_form,
-                                          stream);
+            // Streaming unzip: launch the receiver onto the compute stream, which overlaps with the dispatch kernel
+            pybind11::object unzip_result = pybind11::none();
+            if (unzip) {
+                // Chunk tasks
+                int num_chunks = 0;
+                for (const auto& n: num_recv_tokens_per_expert_list)
+                    num_chunks += math::ceil_div(n, unzip_chunk_size);
+
+                // Outputs and states
+                const auto int_options = torch::TensorOptions(torch::kCUDA).dtype(torch::kInt);
+                auto atomic_to_zip = torch::empty({num_expanded_tokens}, int_options);
+                auto zip_to_atomic = torch::empty({num_recv_tokens, num_topk}, int_options);
+                auto num_valid_topk = torch::empty({num_recv_tokens}, int_options);
+                auto task_queue = torch::empty({num_chunks, 4}, int_options);
+                auto chunk_done = torch::empty({num_chunks}, int_options);
+                auto scratch = torch::empty({get_unzip_num_scratch_ints(num_local_experts, num_channels, context->num_scaleup_ranks)}, int_options);
+                CUDA_RUNTIME_CHECK(cudaMemsetAsync(atomic_to_zip.data_ptr(), 0xff, atomic_to_zip.nbytes(), compute_stream.stream()));
+                CUDA_RUNTIME_CHECK(cudaMemsetAsync(task_queue.data_ptr(), 0, task_queue.nbytes(), compute_stream.stream()));
+                CUDA_RUNTIME_CHECK(cudaMemsetAsync(chunk_done.data_ptr(), 0, chunk_done.nbytes(), compute_stream.stream()));
+                CUDA_RUNTIME_CHECK(cudaMemsetAsync(scratch.data_ptr(), 0, scratch.nbytes(), compute_stream.stream()));
+
+                if (not skip_unzip_receiver)
+                    launch_dispatch_unzip(context->buffer, context->workspace,
+                                      unzip_slot_flags, current_unzip_epoch,
+                                      psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
+                                      num_unaligned_recv_tokens_per_expert_ptr,
+                                      psum_num_recv_tokens_per_expert.data_ptr<int>(),
+                                      recv_x.data_ptr(), recv_sf_ptr,
+                                      recv_sf_token_stride, recv_sf_hidden_stride,
+                                      recv_topk_weights_ptr,
+                                      recv_topk_idx_ptr,
+                                      atomic_to_zip.data_ptr<int>(), zip_to_atomic.data_ptr<int>(),
+                                      num_valid_topk.data_ptr<int>(),
+                                      recv_src_metadata.data_ptr<int>(), channel_linked_list_ptr,
+                                      scratch.data_ptr<int>(), chunk_done.data_ptr<int>(), task_queue.data_ptr<int>(),
+                                      num_recv_tokens, unzip_chunk_size,
+                                      num_max_tokens_per_rank,
+                                      num_hidden_bytes, num_sf_packs,
+                                      num_experts, num_topk, expert_alignment,
+                                      context->scaleout_rank_idx, context->scaleup_rank_idx,
+                                      context->num_scaleout_ranks, context->num_scaleup_ranks,
+                                      num_channels,
+                                      num_unzip_sms, jit->device.get_num_smem_bytes(),
+                                      context->num_gpu_timeout_cycles,
+                                      cached_mode, row_form,
+                                      compute_stream);
+                unzip_result = pybind11::make_tuple(task_queue, atomic_to_zip, zip_to_atomic, num_valid_topk);
+            } else if (not skip_copy_epilogue) {
+                // Launch copy kernels with full SMs
+                launch_dispatch_copy_epilogue(context->buffer, context->workspace,
+                                              psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
+                                              psum_num_recv_tokens_per_expert.data_ptr<int>(),
+                                              recv_x.data_ptr(), recv_sf_ptr,
+                                              recv_topk_idx_ptr, recv_topk_weights_ptr,
+                                              recv_src_metadata.data_ptr<int>(),
+                                              channel_linked_list_ptr,
+                                              num_unaligned_recv_tokens_per_expert_ptr,
+                                              num_recv_tokens, num_max_tokens_per_rank,
+                                              num_hidden_bytes,
+                                              num_sf_packs, recv_sf_token_stride, recv_sf_hidden_stride,
+                                              num_experts, num_topk, expert_alignment,
+                                              context->scaleout_rank_idx, context->scaleup_rank_idx,
+                                              context->num_scaleout_ranks, context->num_scaleup_ranks,
+                                              jit->device.get_num_sms(),
+                                              jit->device.get_num_smem_bytes(),
+                                              num_channels,
+                                              do_expand, cached_mode,
+                                              do_zero_padding,
+                                              row_form,
+                                              stream);
+            }
 
             auto result = pybind11::make_tuple(
                 recv_x, recv_sf,
@@ -825,7 +937,8 @@ public:
                 recv_src_metadata,
                 dst_buffer_slot_idx,
                 token_metadata_at_forward,
-                channel_linked_list);
+                channel_linked_list,
+                unzip_result);
 
             // For non-deferring tensor recording
             if (tensors_to_record_opt.has_value()) {
@@ -875,12 +988,26 @@ public:
             const bool& async_with_compute_stream,
             const bool& allocate_on_comm_stream,
             const bool& use_expanded_layout,
-            const bool& defer_epilogue) const {
+            const bool& defer_epilogue,
+            const std::optional<torch::Tensor>& done_signal) const {
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0 and num_sms <= jit->device.get_num_sms());
         EP_HOST_ASSERT((num_sms > 1 or context->num_scaleout_ranks == 1 or context->num_scaleup_ranks == 1) and
                        "Hybrid combine requires at least 2 SMs");
         EP_HOST_ASSERT(not defer_epilogue or async_with_compute_stream);
+
+        // Readiness signal of the expanded input rows, for overlapping with the expert computation
+        // NOTES: a nonzero `done_signal[i]` means row `i` of `x` is ready; with it, the producer must run concurrently
+        // (i.e. not ahead of this call on the compute stream), so `async_with_compute_stream` is required, and the
+        // epilogue cannot be deferred (its allocations would happen while the kernel waits)
+        if (done_signal.has_value()) {
+            EP_HOST_ASSERT(context->num_scaleout_ranks > 1 and "The done signal only supports the hybrid combine");
+            EP_HOST_ASSERT(use_expanded_layout and "The done signal only supports the expanded layout");
+            EP_HOST_ASSERT(done_signal->is_cuda() and done_signal->is_contiguous());
+            EP_HOST_ASSERT(done_signal->scalar_type() == torch::kInt);
+            EP_HOST_ASSERT(done_signal->dim() == 1 and done_signal->size(0) == x.size(0));
+            EP_HOST_ASSERT(async_with_compute_stream and not defer_epilogue);
+        }
 
         // Check data
         const auto [num_tokens, hidden] = get_shape<2>(x);
@@ -966,6 +1093,16 @@ public:
             EP_HOST_ASSERT(channel_linked_list->scalar_type() == torch::kInt);
         }
 
+        // Allocate the outputs before launching (when not deferred)
+        // NOTES: with `done_signal`, the combine kernel waits for the producers on the compute stream, while an allocation
+        // after the launch may synchronize (e.g. allocator growth) and deadlock the host
+        std::optional<torch::Tensor> pre_combined_x, pre_combined_topk_weights;
+        if (not defer_epilogue) {
+            pre_combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
+            if (topk_weights.has_value())
+                pre_combined_topk_weights = torch::empty({num_combined_tokens, num_topk}, topk_weights->options());
+        }
+
         // Push data into remote buffers
         // NOTES: we don't use `num_hidden_bytes` due to enable later quantization possibility
         const auto reduce_buffer = launch_combine(
@@ -986,6 +1123,7 @@ public:
             num_sms, jit->device.get_num_smem_bytes(),
             num_channels,
             use_expanded_layout, allow_multiple_reduction,
+            done_signal.has_value() ? done_signal->data_ptr<int>() : nullptr,
             comm_stream);
 
         // For tensor recording
@@ -993,17 +1131,20 @@ public:
             x, topk_weights, bias_0, bias_1,
             src_metadata, combined_topk_idx,
             psum_num_recv_tokens_per_scaleup_rank,
-            token_metadata_at_forward, channel_linked_list};
+            token_metadata_at_forward, channel_linked_list,
+            done_signal};
 
         // Epilogue can be deferred, so it is a lambda
         auto epilogue = [=, this](const at::cuda::CUDAStream& stream,
                                   const std::optional<std::reference_wrapper<tensor_list_t>>& tensors_to_record_opt) {
             // Allocate output tensors
-            auto combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
+            auto combined_x = pre_combined_x.has_value() ?
+                pre_combined_x.value() : torch::empty({num_combined_tokens, hidden}, x.options());
             auto combined_topk_weights = std::optional<torch::Tensor>();
             float* combined_topk_weights_ptr = nullptr;
             if (topk_weights.has_value()) {
-                combined_topk_weights = torch::empty({num_combined_tokens, num_topk}, topk_weights->options());
+                combined_topk_weights = pre_combined_topk_weights.has_value() ?
+                    pre_combined_topk_weights.value() : torch::empty({num_combined_tokens, num_topk}, topk_weights->options());
                 combined_topk_weights_ptr = combined_topk_weights->data_ptr<float>();
             }
 

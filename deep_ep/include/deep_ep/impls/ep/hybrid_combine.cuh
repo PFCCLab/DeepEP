@@ -9,7 +9,7 @@
 
 namespace deep_ep::ep {
 
-template <bool kUseExpandedLayout, bool kAllowMultipleReduction,
+template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kUseDoneSignal,
           int kNumSMs,
           int kNumScaleupWarps, int kNumForwardWarps,
           int kNumScaleoutRanks, int kNumScaleupRanks,
@@ -40,7 +40,8 @@ hybrid_combine_impl(nv_bfloat16* x,
                     const ncclDevComm_t nccl_dev_comm, const ncclWindow_t nccl_window,
                     void* buffer, void* workspace,
                     const int scaleout_rank_idx, const int scaleup_rank_idx,
-                    int num_reduced_tokens) {
+                    int num_reduced_tokens,
+                    const int* done_signal) {
     // Utils
     const auto sm_idx = static_cast<int>(blockIdx.x);
     const auto thread_idx = static_cast<int>(threadIdx.x);
@@ -150,11 +151,28 @@ hybrid_combine_impl(nv_bfloat16* x,
 
         // Shape of `channel_linked_list`: `[kNumChannels, kNumMaxTokensPerChannel + 1, kNumScaleupRanks]`
         // Iterate until all scale-up peers finish
+        EP_STATIC_ASSERT(kNumScaleupRanks <= 64, "Too many scale-up ranks for 64-bit mask");
+        using mask_t = std::conditional_t<(kNumScaleupRanks <= 32), uint32_t, uint64_t>;
         int dst_scaleup_rank_idx = channel_idx;
         int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_token_idx[kNumScaleupRanksPerLane] = {};
         #pragma unroll
         for (int i = 0; i < kNumScaleupRanksPerLane; ++ i)
             stored_token_idx[i] = -1;
+
+        // Optional readiness of the expanded input rows, for the overlap with the expert computation:
+        // a peer's head token is only sent once all its rows are done, while the other peers keep moving
+        // (each `(channel, peer)` stream stays FIFO, which is all the forwarder requires)
+        EP_STATIC_ASSERT(not kUseDoneSignal or kUseExpandedLayout, "The done signal only supports the expanded layout");
+        const auto is_token_ready = [&](const int& token_idx) {
+            #pragma unroll
+            for (int k = 0; k < kNumTopk; ++ k) {
+                const auto row_idx = __ldg(src_metadata + token_idx * (2 + kNumTopk) + 2 + k);
+                if (row_idx >= 0 and ptx::ld_acquire_sys(done_signal + row_idx) == 0)
+                    return false;
+            }
+            return true;
+        };
+        int64_t idle_start_clock = 0;
         while (true) {
             // Load token indices in the list
             #pragma unroll
@@ -175,13 +193,44 @@ hybrid_combine_impl(nv_bfloat16* x,
             if (exited)
                 break;
 
-            // Process tokens for all ranks together using bitmask to skip inactive ranks
-            EP_STATIC_ASSERT(kNumScaleupRanks <= 64, "Too many scale-up ranks for 64-bit mask");
-            using mask_t = std::conditional_t<(kNumScaleupRanks <= 32), uint32_t, uint64_t>;
+            // Process tokens for all ranks together using bitmask to skip inactive (or not ready) ranks
             mask_t wip_mask = 0;
             #pragma unroll
-            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j)
-                wip_mask |= static_cast<mask_t>(ptx::gather(stored_token_idx[j] >= 0)) << (j * 32);
+            for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                bool ready = stored_token_idx[j] >= 0;
+                if constexpr (kUseDoneSignal)
+                    ready = ready and is_token_ready(stored_token_idx[j]);
+                wip_mask |= static_cast<mask_t>(ptx::gather(ready)) << (j * 32);
+            }
+            if constexpr (kUseDoneSignal) {
+                if (wip_mask == 0) {
+                    // Publish the sent ones before idling, so that the forwarders are not held
+                    update_tails(true);
+
+                    // Timeout checks
+                    if (idle_start_clock == 0) {
+                        idle_start_clock = clock64();
+                    } else if (clock64() - idle_start_clock >= kNumTimeoutCycles) {
+                        #pragma unroll
+                        for (int j = 0; j < kNumScaleupRanksPerLane; ++ j) {
+                            if (const auto t = stored_token_idx[j]; t >= 0) {
+                                printf("DeepEP hybrid combine timeout (done signal), scale-out: %d, scale-up: %d, channel: %d, "
+                                       "peer: %d, list index: %d, token: %d\n",
+                                       scaleout_rank_idx, scaleup_rank_idx, channel_idx, j * 32 + lane_idx,
+                                       stored_ll_idx[j], t);
+                            }
+                        }
+                        ptx::trap();
+                    }
+                    __nanosleep(64);
+                    continue;
+                }
+                idle_start_clock = 0;
+
+                // The rows are written by the generic proxy, while TMA loads them by the async proxy
+                asm volatile("fence.proxy.async.global;" ::: "memory");
+            }
+            const auto sent_mask = wip_mask;
             while (wip_mask) {
                 // Find next active rank after `dst_scaleup_rank_idx` (round-robin)
                 const auto start = (dst_scaleup_rank_idx + 1) % kNumScaleupRanks;
@@ -341,10 +390,10 @@ hybrid_combine_impl(nv_bfloat16* x,
             // NOTES: TMA wait is inside
             update_tails();
 
-            // Move linked list
+            // Move linked list (only for the sent ones)
             #pragma unroll
             for (int i = 0; i < kNumScaleupRanksPerLane; ++ i)
-                stored_ll_idx[i] += (stored_token_idx[i] >= 0);
+                stored_ll_idx[i] += static_cast<int>((sent_mask >> (i * 32 + lane_idx)) & 1);
         }
 
         // Update for the unissued ones

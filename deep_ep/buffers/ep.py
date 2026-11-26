@@ -225,6 +225,28 @@ class EPHandle:
             self.recv_src_metadata[:, 2:] = slot_ptrs
 
 
+class UnzipOutputs:
+    """
+    Extra outputs of the streaming unzip dispatch (see `unzip_chunk_size` in `EPBuffer.dispatch`).
+    All mappings are filled progressively, and are valid for a chunk once its task is ready.
+
+    Attributes:
+        task_queue: `[num_chunks, 4]` with `torch.int`, `[local_expert_idx, m_start, m_size, ready]`, pushed in
+            completion order (random across experts). `m_start` indexes the expanded rows.
+        atomic_to_zip: `[num_expanded_tokens]` with `torch.int`, the receive index of each expanded row, `-1` for padding.
+        zip_to_atomic: `[num_recv_tokens, num_topk]` with `torch.int`, the expanded row of each (token, top-k) slot,
+            `-1` for experts not on this rank. Same values as `handle.recv_src_metadata[:, 2:]` in the forward.
+        num_valid_topk: `[num_recv_tokens]` with `torch.int`, the number of local experts of each token.
+    """
+
+    def __init__(self, task_queue: torch.Tensor, atomic_to_zip: torch.Tensor,
+                 zip_to_atomic: torch.Tensor, num_valid_topk: torch.Tensor):
+        self.task_queue = task_queue
+        self.atomic_to_zip = atomic_to_zip
+        self.zip_to_atomic = zip_to_atomic
+        self.num_valid_topk = num_valid_topk
+
+
 class EPBuffer(BufferBase):
     """
     The EP communication buffer, which supports:
@@ -599,7 +621,9 @@ class EPBuffer(BufferBase):
                  do_expand: bool = False,
                  do_zero_padding: bool = False,
                  use_tma_aligned_col_major_sf: bool = False,
-                 defer_epilogue: bool = False) \
+                 defer_epilogue: bool = False,
+                 unzip_chunk_size: int = 0,
+                 num_unzip_sms: int = 0) \
             -> Union[Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
                            Optional[torch.Tensor], Optional[torch.Tensor],
                            EPHandle, EventOverlap], EventOverlap]:
@@ -647,11 +671,20 @@ class EPBuffer(BufferBase):
             use_tma_aligned_col_major_sf: whether to use TMA-aligned column-major layout for scale factors.
             defer_epilogue: whether to defer the CPU receive-count wait and copy epilogue until
                 `event.current_stream_wait()` is called. This requires `async_with_compute_stream=True`.
+            unzip_chunk_size: enable the streaming unzip if positive (hybrid mode only). Instead of the copy
+                epilogue, a receiver kernel is launched onto the current stream, which runs concurrently with the
+                dispatch kernel and expands tokens into the per-expert layout in arrival order, publishing a
+                `[expert, m_start, m_size, ready]` task every time `unzip_chunk_size` rows of an expert are written.
+                Requires `do_expand=True`, `do_zero_padding=False`, `async_with_compute_stream=True`, and a
+                multiple of `expert_alignment`. With a cached `handle`, the expanded rows are re-assigned
+                (not replayed), and the handle's metadata is kept untouched.
+            num_unzip_sms: the number of SMs for the streaming unzip receiver (must be positive if enabled).
 
         Returns:
             recv_x: received tokens, the same type and tuple as the input `x`.
                 Only returned when `defer_epilogue=False`.
             recv_topk_idx: received expert indices. Only returned when `defer_epilogue=False`.
+                With the streaming unzip, it is `[num_recv_tokens, num_topk]` local expert indices (`-1` for others).
             recv_topk_weights: received expert weights (`None` if `topk_weights` was not provided).
                 Only returned when `defer_epilogue=False`.
             handle: the returned communication handle. Only returned when `defer_epilogue=False`.
@@ -659,6 +692,7 @@ class EPBuffer(BufferBase):
                 With `defer_epilogue=True`, this function returns the `EventOverlap` object directly instead
                 of the five-item tuple. Call `event.current_stream_wait()` to run the copy epilogue and obtain
                 `(recv_x, recv_topk_idx, recv_topk_weights, handle)`.
+            unzip_outputs: only returned (as the sixth item) with the streaming unzip, an `UnzipOutputs`.
         """
         assert not do_handle_copy, '`do_handle_copy` must be False; handle copying is no longer supported'
         check_torch_deterministic()
@@ -722,7 +756,8 @@ class EPBuffer(BufferBase):
                                                                  do_cpu_sync, do_expand,
                                                                  do_zero_padding,
                                                                  use_tma_aligned_col_major_sf,
-                                                                 defer_epilogue)
+                                                                 defer_epilogue,
+                                                                 unzip_chunk_size, num_unzip_sms)
         event_overlap = EventOverlap(event)
 
         def finalize_dispatch(dispatch_result: tuple, deterministic_by_hook: bool):
@@ -736,7 +771,8 @@ class EPBuffer(BufferBase):
              recv_src_metadata,
              dst_buffer_slot_idx,
              token_metadata_at_forward,
-             channel_linked_list) = dispatch_result
+             channel_linked_list,
+             unzip_result) = dispatch_result
 
             # Create handle if not cached
             nonlocal handle
@@ -761,7 +797,8 @@ class EPBuffer(BufferBase):
             # the non-expand layout reproducible, so the sort is only needed for the expanded one,
             # whose output rows are still assigned with atomics
             # NOTES: must stay in sync with `use_deterministic_kernel` in `csrc/buffers/ep.hpp`
-            if self.deterministic and do_expand:
+            # The streaming unzip relies on the kernel-side path, and its expanded rows are in arrival order by design
+            if self.deterministic and do_expand and unzip_result is None:
                 deterministic_epilogue = functools.partial(
                     handle.deterministic_sort,
                     do_cpu_sync, is_cached_dispatch,
@@ -774,6 +811,8 @@ class EPBuffer(BufferBase):
 
             # Return values
             recv_x = (recv_x, recv_sf) if recv_sf is not None else recv_x
+            if unzip_result is not None:
+                return recv_x, recv_topk_idx, recv_topk_weights, handle, UnzipOutputs(*unzip_result)
             return recv_x, recv_topk_idx, recv_topk_weights, handle
 
         # Just launch the dispatch
@@ -784,7 +823,11 @@ class EPBuffer(BufferBase):
 
         # Do epilogue ASAP
         assert result is not None
-        return *finalize_dispatch(result, async_with_compute_stream), event_overlap
+        outputs = finalize_dispatch(result, async_with_compute_stream)
+        if unzip_chunk_size > 0:
+            recv_x, recv_topk_idx, recv_topk_weights, handle, unzip_outputs = outputs
+            return recv_x, recv_topk_idx, recv_topk_weights, handle, event_overlap, unzip_outputs
+        return *outputs, event_overlap
 
     @staticmethod
     def _unpack_bias(bias: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]) \
@@ -806,7 +849,8 @@ class EPBuffer(BufferBase):
                 previous_event: EventHandle = None,
                 async_with_compute_stream: bool = False,
                 allocate_on_comm_stream: bool = False,
-                defer_epilogue: bool = False) \
+                defer_epilogue: bool = False,
+                done_signal: Optional[torch.Tensor] = None) \
             -> Union[Tuple[torch.Tensor, Optional[torch.Tensor], EventOverlap], EventOverlap]:
         """
         Combine (reduce) tokens from different ranks back to their original ranks.
@@ -829,6 +873,13 @@ class EPBuffer(BufferBase):
                 communication stream.
             defer_epilogue: whether to defer the reduce epilogue until `event.current_stream_wait()` is called.
                 This requires `async_with_compute_stream=True`.
+            done_signal: `[num_tokens]` with `torch.int` (the same rows as `x`), optional readiness flags for
+                overlapping with the producer of `x` (hybrid mode and expanded layout only). A row is only read once
+                its flag is nonzero (written by the producer with release semantics); a token is sent once all its
+                rows are ready. Each `(channel, scale-up peer)` stream is still sent in order, but the peers do not
+                block each other. The producer must run concurrently, so `async_with_compute_stream=True` is
+                required and `defer_epilogue` is not supported. Do not call any operator that may allocate or
+                synchronize on the host before all producers are launched, or it may deadlock.
 
         Returns:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, hidden]` and type `torch.bfloat16`.
@@ -862,7 +913,8 @@ class EPBuffer(BufferBase):
                                                                 async_with_compute_stream,
                                                                 allocate_on_comm_stream,
                                                                 handle.do_expand,
-                                                                defer_epilogue)
+                                                                defer_epilogue,
+                                                                done_signal)
         event_overlap = EventOverlap(event)
         if deferred_epilogue is not None:
             event_overlap.register_hook_after_wait(deferred_epilogue)

@@ -39,7 +39,11 @@ static void* launch_combine(void* x,
                             const int& num_sms, const int& num_smem_bytes,
                             const int& num_channels,
                             const bool& use_expanded_layout, const bool& allow_multiple_reduction,
+                            const int* done_signal,
                             const at::cuda::CUDAStream& stream) {
+    // The readiness signal is only supported by the hybrid kernel
+    EP_HOST_ASSERT(done_signal == nullptr or num_scaleout_ranks > 1);
+
     // Maximize shared memory utilization
     const auto token_layout = get_combine_token_layout(hidden, sizeof(nv_bfloat16), num_topk);
     auto num_warps = std::min(num_smem_bytes / token_layout.get_num_bytes<true>(), 32);
@@ -76,8 +80,8 @@ static void* launch_combine(void* x,
                                 num_qps, num_timeout_cycles);
     } else {
         header_name = "hybrid_combine";
-        func_name = std::format("hybrid_combine_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
-                                use_expanded_layout, allow_multiple_reduction,
+        func_name = std::format("hybrid_combine_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>",
+                                use_expanded_layout, allow_multiple_reduction, done_signal != nullptr,
                                 num_sms,
                                 num_scaleup_warps, num_forward_warps,
                                 num_scaleout_ranks, num_scaleup_ranks,
@@ -126,7 +130,8 @@ static void __instantiate_kernel() {{
             nccl_dev_comm, nccl_window,
             buffer, workspace,
             scaleout_rank_idx, scaleup_rank_idx,
-            num_reduced_tokens
+            num_reduced_tokens,
+            done_signal
         );
     }
 

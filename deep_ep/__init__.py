@@ -85,7 +85,7 @@ from . import comm
 from .comm import destroy_all_managed_nccl_comm, get_physical_domain_size, get_logical_domain_size
 from .buffers.allocator import BufferAllocator
 from .buffers.base import BufferBase
-from .buffers.ep import EPBuffer, EPHandle
+from .buffers.ep import EPBuffer, EPHandle, UnzipOutputs
 from .buffers.engram import EngramBuffer
 from .buffers.bucket import BucketBuffer, BucketSession
 from .buffers.pp import PPBuffer
