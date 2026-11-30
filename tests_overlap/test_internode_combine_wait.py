@@ -1,6 +1,6 @@
 ########################################
 #
-# aq submit --nodes 2 -u liangshuhao --borrow mpirun python ../../../tests/run.py all test_internode_combine_wait.py
+# aq submit --nodes 2 -u liangshuhao mpirun python ../../../tests/run.py all test_internode_combine_wait.py
 # aq wait <tid>
 # aq logs <tid>
 #
@@ -26,10 +26,6 @@ NUM_ITERS = 30
 DELAY_MS = 300
 
 
-def log(rank, msg):
-    print(f"[rank {rank}] {msg}", flush=True)
-
-
 def combine_async(buffer, x, handle, topk_weights=None, done_signal=None):
     return buffer.combine(x, handle, topk_weights=topk_weights, num_sms=NUM_COMM_SMS,
                           async_with_compute_stream=True, done_signal=done_signal)
@@ -40,21 +36,22 @@ def check(name, hs_out, hs_embed, probs_out, probs_embed):
     assert bool((probs_out == probs_embed).all()), name
 
 
-def measure(fn):
-    """GPU 时间线上从发起到当前流 (已等待 combine) 完成的耗时, 取中位数, 单位 us"""
+def measure(name, fn):
+    """GPU 时间线上从发起到当前流 (已等待 combine) 完成的耗时"""
     samples = []
+    e0, e1 = (paddle.cuda.Event(enable_timing=True) for _ in range(2))
     for i in range(3 + NUM_ITERS):
-        paddle.device.synchronize()
-        dist.barrier()
-        e_start = paddle.device.Event(enable_timing=True)
-        e_end = paddle.device.Event(enable_timing=True)
-        e_start.record()
+        paddle.randn([1024, 1024, 1024])
+        dist.all_reduce(paddle.empty([1]))
+        e0.record()
         fn()
-        e_end.record()
-        paddle.device.synchronize()
+        e1.record()
+        e1.synchronize()
         if i >= 3:
-            samples.append(e_start.elapsed_time(e_end) * 1e3)
-    return sorted(samples)[len(samples) // 2]
+            samples.append(e0.elapsed_time(e1))
+    samples = sorted(samples)[5:-5]
+    t = sum(samples) / len(samples)
+    print(f"{name}: {t:.3f} ms")
 
 
 def main():
@@ -76,6 +73,8 @@ def main():
     hs_embed = safe_norm_bf16(hidden_states.unsqueeze(1).float() * freqs).sum(axis=1)
     probs_embed = topk_probs * (topk_indices + 2).float().log()
 
+    ################################# VALIDATE #################################
+
     recv_x, _, recv_probs, handle, _ = dispatch_unzip(buffer, hidden_states, topk_indices, topk_probs)
     _, row_expert, _ = get_row_layout(handle.num_unaligned_recv_tokens_per_expert.tolist())
     x, probs = get_combine_input(recv_x, recv_probs, row_expert + ep_offset)
@@ -94,34 +93,34 @@ def main():
 
     # 3. 启动时 done 未就绪, host sleep 后再填充
     done = paddle.zeros([num_rows], dtype="int32")
-    paddle.device.synchronize()
+    e0, e1 = (paddle.cuda.Event(enable_timing=True) for _ in range(2))
     dist.barrier()
-    e_start = paddle.device.Event(enable_timing=True)
-    e_end = paddle.device.Event(enable_timing=True)
-    e_start.record()
+
+    e0.record()
     hs_out, probs_out, event = combine_async(buffer, x, handle, probs, done)
     time.sleep(DELAY_MS / 1e3)
     done[:] = ones
     event.current_stream_wait()
-    e_end.record()
-    paddle.device.synchronize()
-    t = e_start.elapsed_time(e_end)
+    e1.record()
+    e1.synchronize()
+
+    t = e0.elapsed_time(e1)
     check("late-fill", hs_out, hs_embed, probs_out, probs_embed)
-    log(rank, f"late-fill: combine {t:.2f} ms (host sleep {DELAY_MS} ms)")
+    print(f"late-fill: combine {t:.3f} ms (host sleep {DELAY_MS} ms)")
     assert t > DELAY_MS * 0.5, "combine should have waited for the done signal"
 
     dist.barrier()
     print("PASSED", flush=True)
 
-    # 性能: done 全部就绪时, 等待逻辑的额外开销
+    ################################# PROFILE ##################################
+
     def run(d):
         _, _, event = combine_async(buffer, x, handle, probs, d)
         event.current_stream_wait()
 
     done = ones.clone()
-    results = [("no-signal", measure(lambda: run(None))), ("ready-signal", measure(lambda: run(done)))]
-    if rank in (0, 8):
-        log(rank, ", ".join(f"{k}: {v:.1f} us" for k, v in results))
+    measure("no-signal", lambda: run(None))
+    measure("ready-signal", lambda: run(done))
 
 
 if __name__ == "__main__":
