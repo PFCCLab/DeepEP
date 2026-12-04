@@ -6,7 +6,10 @@
 #include <sstream>
 
 #include <nccl.h>
-#include <nccl_device/core.h>
+// Must precede Paddle's `dynload/nccl.h` (via `process_group_nccl.h`), which wraps
+// `ncclDevCommCreate` etc. but only includes <nccl.h>; since NCCL 2.32 they are
+// declared in <nccl_device/host.h> instead of <nccl_device/core.h>.
+#include <nccl_device.h>
 
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
